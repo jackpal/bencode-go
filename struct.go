@@ -25,6 +25,17 @@ type structBuilder struct {
 	// if map_ != nil, write val to map_[key] on each change
 	map_ reflect.Value
 	key  reflect.Value
+
+	// errp is shared by a builder and all of its sub-builders. The first
+	// error recorded (e.g. an integer that does not fit its destination)
+	// is returned by Unmarshal.
+	errp *error
+}
+
+func (b *structBuilder) setErr(err error) {
+	if b.errp != nil && *b.errp == nil {
+		*b.errp = err
+	}
 }
 
 var nobuilder *structBuilder
@@ -97,16 +108,44 @@ func setfloat(v reflect.Value, f float64) {
 	}
 }
 
-func setint(val reflect.Value, i int64) {
+func (b *structBuilder) setint(val reflect.Value, i int64) {
 	switch v := val; v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		v.SetInt(int64(i))
+		if v.OverflowInt(i) {
+			b.setErr(fmt.Errorf("bencode: integer %d overflows %s", i, v.Type()))
+			return
+		}
+		v.SetInt(i)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if i < 0 || v.OverflowUint(uint64(i)) {
+			b.setErr(fmt.Errorf("bencode: integer %d overflows %s", i, v.Type()))
+			return
+		}
 		v.SetUint(uint64(i))
 	case reflect.Interface:
 		v.Set(reflect.ValueOf(i))
 	default:
 		// Ignore mismatched types gracefully without panicking.
+	}
+}
+
+func (b *structBuilder) setuint(val reflect.Value, i uint64) {
+	switch v := val; v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if i > math.MaxInt64 || v.OverflowInt(int64(i)) {
+			b.setErr(fmt.Errorf("bencode: integer %d overflows %s", i, v.Type()))
+			return
+		}
+		v.SetInt(int64(i))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if v.OverflowUint(i) {
+			b.setErr(fmt.Errorf("bencode: integer %d overflows %s", i, v.Type()))
+			return
+		}
+		v.SetUint(i)
+	case reflect.Interface:
+		v.Set(reflect.ValueOf(int64(i)))
+	default:
 	}
 }
 
@@ -137,7 +176,7 @@ func (b *structBuilder) Int64(i int64) {
 	if isfloat(v) {
 		setfloat(v, float64(i))
 	} else {
-		setint(v, i)
+		b.setint(v, i)
 	}
 }
 
@@ -157,7 +196,7 @@ func (b *structBuilder) Uint64(i uint64) {
 	if isfloat(v) {
 		setfloat(v, float64(i))
 	} else {
-		setint(v, int64(i))
+		b.setuint(v, i)
 	}
 }
 
@@ -177,7 +216,7 @@ func (b *structBuilder) Float64(f float64) {
 	if isfloat(v) {
 		setfloat(v, f)
 	} else {
-		setint(v, int64(f))
+		b.setint(v, int64(f))
 	}
 }
 
@@ -221,7 +260,7 @@ func (b *structBuilder) Elem(i int) builder {
 	switch v := b.val; v.Kind() {
 	case reflect.Array:
 		if i < v.Len() {
-			return &structBuilder{val: v.Index(i)}
+			return &structBuilder{val: v.Index(i), errp: b.errp}
 		}
 	case reflect.Slice:
 		if i >= v.Cap() {
@@ -244,7 +283,7 @@ func (b *structBuilder) Elem(i int) builder {
 			v.SetLen(i + 1)
 		}
 		if i < v.Len() {
-			return &structBuilder{val: v.Index(i)}
+			return &structBuilder{val: v.Index(i), errp: b.errp}
 		}
 	}
 	return nobuilder
@@ -284,7 +323,7 @@ func (b *structBuilder) Key(k string) builder {
 			key := bencodeKey(field, nil)
 			if strings.ToLower(key) == k ||
 				strings.ToLower(field.Name) == k {
-				return &structBuilder{val: v.Field(i)}
+				return &structBuilder{val: v.Field(i), errp: b.errp}
 			}
 		}
 	case reflect.Map:
@@ -298,7 +337,7 @@ func (b *structBuilder) Key(k string) builder {
 		if elem.IsValid() {
 			val.Set(elem)
 		}
-		return &structBuilder{val: val, map_: v, key: key}
+		return &structBuilder{val: val, map_: v, key: key, errp: b.errp}
 	}
 	return nobuilder
 }
@@ -363,19 +402,23 @@ func unmarshalValue(r io.Reader, v reflect.Value) (err error) {
 
 func unmarshalValueWithState(r io.Reader, v reflect.Value, state *decodeState) (err error) {
 	var b *structBuilder
+	var buildErr error
 
 	// XXX: Decide if the extra codnitions are needed. Affect map?
 	if ptr := v; ptr.Kind() == reflect.Ptr {
 		if slice := ptr.Elem(); slice.Kind() == reflect.Slice || slice.Kind() == reflect.Int || slice.Kind() == reflect.String {
-			b = &structBuilder{val: slice}
+			b = &structBuilder{val: slice, errp: &buildErr}
 		}
 	}
 
 	if b == nil {
-		b = &structBuilder{val: v}
+		b = &structBuilder{val: v, errp: &buildErr}
 	}
 
 	err = parse(r, b, state)
+	if err == nil {
+		err = buildErr
+	}
 	return
 }
 
