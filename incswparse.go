@@ -30,16 +30,26 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		str := string(integerBuffer)
 		if s.opts.Strict {
 			if err := validateStrictInteger(integerBuffer); err != nil {
 				return nil, err
 			}
+			integer, err := strconv.ParseInt(str, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("bencode: invalid integer %q: %w", str, err)
+			}
+			return integer, nil
 		}
-		integer, err := strconv.ParseInt(string(integerBuffer), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("bencode: invalid integer %q: %w", string(integerBuffer), err)
+		integer, err := strconv.ParseInt(str, 10, 64)
+		if err == nil {
+			return integer, nil
 		}
-		return integer, nil
+		uinteger, uerr := strconv.ParseUint(str, 10, 64)
+		if uerr == nil {
+			return uinteger, nil
+		}
+		return nil, fmt.Errorf("bencode: invalid integer %q: %w", str, err)
 
 	case 'l':
 		if err := s.incDepth(); err != nil {
@@ -118,6 +128,9 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 		}
 
 	default:
+		if !s.opts.Strict && (ch < '0' || ch > '9') {
+			return nil, fmt.Errorf("Unexpected character: '%v'", ch)
+		}
 		data.UnreadByte()
 		lenBuf, err := readNumBytes(data, ':')
 		if err != nil {

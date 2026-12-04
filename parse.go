@@ -2,7 +2,6 @@ package bencode
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -115,6 +114,50 @@ func decodeStringWithState(r *bufio.Reader, state *decodeState) (data string, er
 	return
 }
 
+func readRawStringBody(r *bufio.Reader, state *decodeState) ([]byte, string, error) {
+	lenBuf, err := readNumBytes(r, ':')
+	if err != nil {
+		return nil, "", err
+	}
+	if state.opts.Strict {
+		if err := validateStrictStringLength(lenBuf); err != nil {
+			return nil, "", err
+		}
+	}
+	strLen, err := strconv.ParseInt(string(lenBuf), 10, 64)
+	if err != nil {
+		return nil, "", fmt.Errorf("bencode: invalid string length %q: %w", string(lenBuf), err)
+	}
+	if err := state.checkStringLength(strLen); err != nil {
+		return nil, "", err
+	}
+	totalLen := len(lenBuf) + 1 + int(strLen)
+	raw := make([]byte, totalLen)
+	copy(raw, lenBuf)
+	raw[len(lenBuf)] = ':'
+	if _, err := io.ReadFull(r, raw[len(lenBuf)+1:]); err != nil {
+		return nil, "", err
+	}
+	return raw, string(raw[len(lenBuf)+1:]), nil
+}
+
+func readRawStringKey(r *bufio.Reader, state *decodeState) ([]byte, string, error) {
+	if err := state.incElement(); err != nil {
+		return nil, "", err
+	}
+	c, err := r.ReadByte()
+	if err != nil {
+		return nil, "", err
+	}
+	if (c < '0' || c > '9') && !(state.opts.Strict && (c == '+' || c == '-')) {
+		return nil, "", errors.New("bencode: non-string dictionary key")
+	}
+	if err := r.UnreadByte(); err != nil {
+		return nil, "", err
+	}
+	return readRawStringBody(r, state)
+}
+
 func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 	if err := state.incElement(); err != nil {
 		return nil, err
@@ -128,30 +171,8 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 		if err := r.UnreadByte(); err != nil {
 			return nil, err
 		}
-		lenBuf, err := readNumBytes(r, ':')
-		if err != nil {
-			return nil, err
-		}
-		if state.opts.Strict {
-			if err := validateStrictStringLength(lenBuf); err != nil {
-				return nil, err
-			}
-		}
-		strLen, err := strconv.ParseInt(string(lenBuf), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("bencode: invalid string length %q: %w", string(lenBuf), err)
-		}
-		if err := state.checkStringLength(strLen); err != nil {
-			return nil, err
-		}
-		totalLen := len(lenBuf) + 1 + int(strLen)
-		raw := make([]byte, totalLen)
-		copy(raw, lenBuf)
-		raw[len(lenBuf)] = ':'
-		if _, err := io.ReadFull(r, raw[len(lenBuf)+1:]); err != nil {
-			return nil, err
-		}
-		return raw, nil
+		raw, _, err := readRawStringBody(r, state)
+		return raw, err
 
 	case c == 'i':
 		buf, err := readNumBytes(r, 'e')
@@ -161,6 +182,9 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 		if state.opts.Strict {
 			if err := validateStrictInteger(buf); err != nil {
 				return nil, err
+			}
+			if _, err := strconv.ParseInt(string(buf), 10, 64); err != nil {
+				return nil, fmt.Errorf("bencode: invalid integer %q: %w", string(buf), err)
 			}
 		} else {
 			str := string(buf)
@@ -228,16 +252,11 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 			if err := r.UnreadByte(); err != nil {
 				return nil, err
 			}
-			keyRaw, err := readRawValue(r, state)
+			keyRaw, key, err := readRawStringKey(r, state)
 			if err != nil {
 				return nil, err
 			}
 			if state.opts.Strict {
-				colonIdx := bytes.IndexByte(keyRaw, ':')
-				if colonIdx == -1 {
-					return nil, errors.New("bencode: invalid dictionary key")
-				}
-				key := string(keyRaw[colonIdx+1:])
 				if hasLastKey {
 					if key == lastKey {
 						return nil, fmt.Errorf("bencode: duplicate dictionary key %q", key)
@@ -421,7 +440,7 @@ func parse(reader io.Reader, builder builder, state *decodeState) (err error) {
 	r, ok := reader.(*bufio.Reader)
 	if !ok {
 		r = newBufioReader(reader)
-		defer bufioReaderPool.Put(r)
+		defer putBufioReader(r)
 	}
 
 	return parseFromReader(r, builder, state)
@@ -436,4 +455,9 @@ func newBufioReader(r io.Reader) *bufio.Reader {
 		return br
 	}
 	return bufio.NewReader(r)
+}
+
+func putBufioReader(br *bufio.Reader) {
+	br.Reset(nil)
+	bufioReaderPool.Put(br)
 }

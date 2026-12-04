@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 )
 
@@ -137,13 +138,28 @@ func (d *Decoder) Decode() (data any, err error) {
 	return state.decode(d.r)
 }
 
+func validateUnmarshalTarget(val any) (reflect.Value, error) {
+	if val == nil {
+		return reflect.Value{}, errors.New("Attempt to unmarshal into a non-pointer")
+	}
+	rv := reflect.ValueOf(val)
+	if rv.Kind() != reflect.Ptr {
+		return reflect.Value{}, errors.New("Attempt to unmarshal into a non-pointer")
+	}
+	if rv.IsNil() {
+		return reflect.Value{}, errors.New("Attempt to unmarshal into a nil pointer")
+	}
+	return rv.Elem(), nil
+}
+
 // Unmarshal reads the next bencode value and parses it into val (which must be a pointer).
 func (d *Decoder) Unmarshal(val any) error {
-	if reflect.TypeOf(val).Kind() != reflect.Ptr {
-		return errors.New("Attempt to unmarshal into a non-pointer")
+	target, err := validateUnmarshalTarget(val)
+	if err != nil {
+		return err
 	}
 	state := &decodeState{opts: d.opts}
-	return unmarshalValueWithState(d.r, reflect.Indirect(reflect.ValueOf(val)), state)
+	return unmarshalValueWithState(d.r, target, state)
 }
 
 // Decode parses the stream r and returns the generic bencode object representation.
@@ -153,7 +169,7 @@ func Decode(reader io.Reader) (data any, err error) {
 	br, ok := reader.(*bufio.Reader)
 	if !ok {
 		br = newBufioReader(reader)
-		defer bufioReaderPool.Put(br)
+		defer putBufioReader(br)
 	}
 	state := &decodeState{opts: DefaultOptions()}
 	return state.decode(br)
@@ -164,7 +180,7 @@ func DecodeWithOptions(reader io.Reader, opts Options) (data any, err error) {
 	br, ok := reader.(*bufio.Reader)
 	if !ok {
 		br = newBufioReader(reader)
-		defer bufioReaderPool.Put(br)
+		defer putBufioReader(br)
 	}
 	state := &decodeState{opts: opts}
 	return state.decode(br)
@@ -172,30 +188,32 @@ func DecodeWithOptions(reader io.Reader, opts Options) (data any, err error) {
 
 // Unmarshal reads and parses the bencode syntax data from r into val using DefaultOptions.
 func Unmarshal(r io.Reader, val any) (err error) {
-	if reflect.TypeOf(val).Kind() != reflect.Ptr {
-		return errors.New("Attempt to unmarshal into a non-pointer")
+	target, err := validateUnmarshalTarget(val)
+	if err != nil {
+		return err
 	}
 	br, ok := r.(*bufio.Reader)
 	if !ok {
 		br = newBufioReader(r)
-		defer bufioReaderPool.Put(br)
+		defer putBufioReader(br)
 	}
 	state := &decodeState{opts: DefaultOptions()}
-	return unmarshalValueWithState(br, reflect.Indirect(reflect.ValueOf(val)), state)
+	return unmarshalValueWithState(br, target, state)
 }
 
 // UnmarshalWithOptions reads and parses bencode syntax data from r into val with custom Options.
 func UnmarshalWithOptions(r io.Reader, val any, opts Options) error {
-	if reflect.TypeOf(val).Kind() != reflect.Ptr {
-		return errors.New("Attempt to unmarshal into a non-pointer")
+	target, err := validateUnmarshalTarget(val)
+	if err != nil {
+		return err
 	}
 	br, ok := r.(*bufio.Reader)
 	if !ok {
 		br = newBufioReader(r)
-		defer bufioReaderPool.Put(br)
+		defer putBufioReader(br)
 	}
 	state := &decodeState{opts: opts}
-	return unmarshalValueWithState(br, reflect.Indirect(reflect.ValueOf(val)), state)
+	return unmarshalValueWithState(br, target, state)
 }
 
 type decodeState struct {
@@ -232,6 +250,9 @@ func (s *decodeState) checkStringLength(length int64) error {
 	}
 	if s.opts.MaxStringLength >= 0 && length > s.opts.MaxStringLength {
 		return fmt.Errorf("bencode: string length %d exceeds limit of %d bytes", length, s.opts.MaxStringLength)
+	}
+	if length > int64(math.MaxInt) {
+		return fmt.Errorf("bencode: string length %d exceeds max int size", length)
 	}
 	return nil
 }
