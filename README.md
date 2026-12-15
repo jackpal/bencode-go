@@ -62,7 +62,7 @@ err := bencode.Marshal(writer, data)
 
 ## Complete documentation
 
-http://godoc.org/github.com/jackpal/bencode-go
+https://pkg.go.dev/github.com/jackpal/bencode-go
 
 ## License
 
