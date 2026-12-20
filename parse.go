@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -108,7 +110,7 @@ func decodeStringWithState(r *bufio.Reader, state *decodeState) (data string, er
 
 	var buf = make([]byte, length)
 	if _, err = io.ReadFull(r, buf); err != nil {
-		return "", err
+		return "", eofToUnexpected(err)
 	}
 	data = string(buf)
 	return
@@ -136,7 +138,7 @@ func readRawStringBody(r *bufio.Reader, state *decodeState) ([]byte, string, err
 	copy(raw, lenBuf)
 	raw[len(lenBuf)] = ':'
 	if _, err := io.ReadFull(r, raw[len(lenBuf)+1:]); err != nil {
-		return nil, "", err
+		return nil, "", eofToUnexpected(err)
 	}
 	return raw, string(raw[len(lenBuf)+1:]), nil
 }
@@ -190,8 +192,8 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 			str := string(buf)
 			if _, err := strconv.ParseInt(str, 10, 64); err != nil {
 				if _, err := strconv.ParseUint(str, 10, 64); err != nil {
-					if _, err := strconv.ParseFloat(str, 64); err != nil {
-						return nil, fmt.Errorf("bencode: bad integer %q", str)
+					if _, err := parseLegacyFloat(str); err != nil {
+						return nil, err
 					}
 				}
 			}
@@ -213,7 +215,7 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 		for {
 			next, err := r.ReadByte()
 			if err != nil {
-				return nil, err
+				return nil, eofToUnexpected(err)
 			}
 			if next == 'e' {
 				raw = append(raw, 'e')
@@ -224,7 +226,7 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 			}
 			elemRaw, err := readRawValue(r, state)
 			if err != nil {
-				return nil, err
+				return nil, eofToUnexpected(err)
 			}
 			raw = append(raw, elemRaw...)
 		}
@@ -243,7 +245,7 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 		for {
 			next, err := r.ReadByte()
 			if err != nil {
-				return nil, err
+				return nil, eofToUnexpected(err)
 			}
 			if next == 'e' {
 				raw = append(raw, 'e')
@@ -254,7 +256,7 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 			}
 			keyRaw, key, err := readRawStringKey(r, state)
 			if err != nil {
-				return nil, err
+				return nil, eofToUnexpected(err)
 			}
 			if state.opts.Strict {
 				if hasLastKey {
@@ -270,7 +272,7 @@ func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
 			}
 			valRaw, err := readRawValue(r, state)
 			if err != nil {
-				return nil, err
+				return nil, eofToUnexpected(err)
 			}
 			raw = append(raw, keyRaw...)
 			raw = append(raw, valRaw...)
@@ -327,6 +329,7 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 		for {
 			c, err = r.ReadByte()
 			if err != nil {
+				err = eofToUnexpected(err)
 				goto exit
 			}
 			if c == 'e' {
@@ -339,6 +342,7 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 			var key string
 			key, err = decodeStringWithState(r, state)
 			if err != nil {
+				err = eofToUnexpected(err)
 				goto exit
 			}
 			if state.opts.Strict {
@@ -357,6 +361,7 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 			}
 			err = parseFromReader(r, build.Key(key), state)
 			if err != nil {
+				err = eofToUnexpected(err)
 				goto exit
 			}
 		}
@@ -382,15 +387,15 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 			str := string(buf)
 			var i int64
 			var i2 uint64
-			var f float64
 			if i, err = strconv.ParseInt(str, 10, 64); err == nil {
 				build.Int64(i)
 			} else if i2, err = strconv.ParseUint(str, 10, 64); err == nil {
 				build.Uint64(i2)
-			} else if f, err = strconv.ParseFloat(str, 64); err == nil {
+			} else if f, ferr := parseLegacyFloat(str); ferr == nil {
+				err = nil
 				build.Float64(f)
 			} else {
-				err = fmt.Errorf("bencode: bad integer %q", str)
+				err = ferr
 				goto exit
 			}
 		}
@@ -407,6 +412,7 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 		for {
 			c, err = r.ReadByte()
 			if err != nil {
+				err = eofToUnexpected(err)
 				goto exit
 			}
 			if c == 'e' {
@@ -418,6 +424,7 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 			}
 			err = parseFromReader(r, build.Elem(n), state)
 			if err != nil {
+				err = eofToUnexpected(err)
 				goto exit
 			}
 			n++
@@ -444,6 +451,24 @@ func parse(reader io.Reader, builder builder, state *decodeState) (err error) {
 	}
 
 	return parseFromReader(r, builder, state)
+}
+
+func parseLegacyFloat(str string) (float64, error) {
+	if strings.ContainsRune(str, '_') {
+		return 0, fmt.Errorf("bencode: bad integer %q", str)
+	}
+	f, err := strconv.ParseFloat(str, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("bencode: bad integer %q", str)
+	}
+	return f, nil
+}
+
+func eofToUnexpected(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 var bufioReaderPool sync.Pool

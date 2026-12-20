@@ -2,6 +2,8 @@ package bencode
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -96,6 +98,43 @@ func TestUnmarshalFloat32Overflow(t *testing.T) {
 	}
 	if err := Unmarshal(strings.NewReader("i1.5e"), &f); err != nil || f != 1.5 {
 		t.Fatalf("expected 1.5, got %v, err=%v", f, err)
+	}
+}
+
+func TestUnmarshalRejectsInvalidFloatLiterals(t *testing.T) {
+	for _, in := range []string{"i1_0e", "iNaNe", "iInfe", "i-Infe", "iInfinitye"} {
+		var f float64
+		if err := Unmarshal(strings.NewReader(in), &f); err == nil {
+			t.Fatalf("expected error unmarshaling %q into float64, got %v", in, f)
+		}
+		var a map[string]any
+		if err := Unmarshal(strings.NewReader("d1:a"+in+"e"), &a); err == nil {
+			t.Fatalf("expected error unmarshaling %q into any, got %v", in, a)
+		}
+		var raw RawMessage
+		if err := Unmarshal(strings.NewReader(in), &raw); err == nil {
+			t.Fatalf("expected error unmarshaling %q into RawMessage, got %q", in, raw)
+		}
+	}
+}
+
+func TestTruncatedContainersReturnUnexpectedEOF(t *testing.T) {
+	for _, in := range []string{"d", "l", "d1:a", "d1:ai1e", "li1e", "5:"} {
+		if _, err := Decode(strings.NewReader(in)); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Decode(%q): got %v, want io.ErrUnexpectedEOF", in, err)
+		}
+		var m any
+		if err := Unmarshal(strings.NewReader(in), &m); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Unmarshal(%q): got %v, want io.ErrUnexpectedEOF", in, err)
+		}
+		var raw RawMessage
+		if err := Unmarshal(strings.NewReader(in), &raw); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Unmarshal RawMessage(%q): got %v, want io.ErrUnexpectedEOF", in, err)
+		}
+	}
+	// Empty stream still returns plain io.EOF.
+	if _, err := Decode(strings.NewReader("")); !errors.Is(err, io.EOF) {
+		t.Fatalf("Decode empty: got %v, want io.EOF", err)
 	}
 }
 

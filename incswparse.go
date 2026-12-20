@@ -61,7 +61,7 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 		for {
 			c, err2 := data.ReadByte()
 			if err2 != nil {
-				return nil, err2
+				return nil, eofToUnexpected(err2)
 			}
 			if c == 'e' {
 				return list, nil
@@ -70,7 +70,7 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 
 			value, err := s.unmarshal(data)
 			if err != nil {
-				return nil, err
+				return nil, eofToUnexpected(err)
 			}
 
 			list = append(list, value)
@@ -89,7 +89,7 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 		for {
 			c, err2 := data.ReadByte()
 			if err2 != nil {
-				return nil, err2
+				return nil, eofToUnexpected(err2)
 			}
 			if c == 'e' {
 				return dictionary, nil
@@ -98,7 +98,7 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 
 			keyVal, err := s.unmarshal(data)
 			if err != nil {
-				return nil, err
+				return nil, eofToUnexpected(err)
 			}
 
 			key, ok := keyVal.(string)
@@ -121,7 +121,7 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 
 			value, err := s.unmarshal(data)
 			if err != nil {
-				return nil, err
+				return nil, eofToUnexpected(err)
 			}
 
 			dictionary[key] = value
@@ -157,7 +157,7 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 
 		var buf = make([]byte, stringLength)
 		if _, err = io.ReadFull(data, buf); err != nil {
-			return nil, err
+			return nil, eofToUnexpected(err)
 		}
 
 		return string(buf), nil

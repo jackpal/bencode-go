@@ -186,7 +186,61 @@ func DecodeWithOptions(reader io.Reader, opts Options) (data any, err error) {
 	return state.decode(br)
 }
 
-// Unmarshal reads and parses the bencode syntax data from r into val using DefaultOptions.
+// Unmarshal reads and parses the bencode syntax data from r and fills in
+// an arbitrary struct or slice pointed at by val.
+// It uses the reflect package to assign to fields
+// and arrays embedded in val.  Well-formed data that does not fit
+// into the struct is discarded.
+//
+// For example, given these definitions:
+//
+//	type Email struct {
+//		Where string;
+//		Addr string;
+//	}
+//
+//	type Result struct {
+//		Name string;
+//		Phone string;
+//		Email []Email
+//	}
+//
+//	var r = Result{ "name", "phone", nil }
+//
+// unmarshalling the bencode syntax string
+//
+//		"d5:emailld5:where4:home4:addr15:gre@example.come\
+//	 d5:where4:work4:addr12:gre@work.comee4:name14:Gr\
+//	 ace R. Emlin7:address15:123 Main Streete"
+//
+// via Unmarshal(s, &r) is equivalent to assigning
+//
+//	r = Result{
+//		"Grace R. Emlin",	// name
+//		"phone",		// no phone given
+//		[]Email{
+//			Email{ "home", "gre@example.com" },
+//			Email{ "work", "gre@work.com" }
+//		}
+//	}
+//
+// Note that the field r.Phone has not been modified and
+// that the bencode field "address" was discarded.
+//
+// Because Unmarshal uses the reflect package, it can only
+// assign to upper case fields.  Unmarshal uses a case-insensitive
+// comparison to match bencode field names to struct field names.
+//
+// If you provide a tag string for a struct member, the tag string
+// will be used as the bencode dictionary key for that member.
+// Bencode understands both the original single-string and updated
+// list-of-key-value-pairs tag string syntax. The list-of-key-value
+// pairs syntax is assumed, with a fallback to the original single-string
+// syntax. The key for bencode values is bencode.
+//
+// To unmarshal a top-level bencode array, pass in a pointer to an empty
+// slice of the correct type.
+// Uses DefaultOptions.
 func Unmarshal(r io.Reader, val any) (err error) {
 	target, err := validateUnmarshalTarget(val)
 	if err != nil {

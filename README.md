@@ -73,6 +73,7 @@ file for details.)
 
 | tag    | Notes                                                                           |
 | ------ | ------------------------------------------------------------------------------- |
+| v1.2.4 | Reject underscores, `NaN`, and `Inf` in `Unmarshal` (preserving legacy decimal/exponent float compatibility in non-strict mode; use `SetStrict(true)` for BEP 3), return `io.ErrUnexpectedEOF` for truncated containers/strings, move full `Unmarshal` doc comment to exported `Unmarshal`, and add MIT notice in `THIRD_PARTY_NOTICES.md`. |
 | v1.2.3 | Reject empty, invalid, or trailing-data `RawMessage` values in `Marshal` instead of emitting corrupt bencode, and fix the `Marshal` doc comment. |
 | v1.2.2 | Reject integer/float overflows in `Unmarshal` (thanks #26), fix nil/pointer/`[]byte`/`bencode:"-"` handling, tighten `RawMessage` validation, and align `Decode` with `Unmarshal`. |
 | v1.2.1 | Fix reflection panics when unmarshaling into maps with concrete element types.  |
