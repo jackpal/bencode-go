@@ -1,55 +1,38 @@
 package bencode
 
-import (
-	"bufio"
-	"errors"
-	"fmt"
-	"io"
-	"strconv"
-)
+import "bufio"
 
 // A relatively fast unmarshaler.
 // Adapted from https://github.com/IncSW/go-bencode/blob/master/unmarshaler.go
-// License: https://github.com/IncSW/go-bencode/blob/master/LICENSE
+// License: MIT (see THIRD_PARTY_NOTICES.md).
 
 func (s *decodeState) decode(data *bufio.Reader) (any, error) {
 	return s.unmarshal(data)
 }
 
 func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
-	if err := s.incElement(); err != nil {
-		return nil, err
-	}
 	ch, err := data.ReadByte()
 	if err != nil {
 		return nil, err
 	}
+	if err := s.incElement(); err != nil {
+		return nil, err
+	}
 	switch ch {
 	case 'i':
-		integerBuffer, err := readNumBytes(data, 'e')
+		var scratch [maxNumLen]byte
+		integerBuffer, err := readNumInto(data, 'e', &scratch)
 		if err != nil {
 			return nil, err
 		}
-		str := string(integerBuffer)
-		if s.opts.Strict {
-			if err := validateStrictInteger(integerBuffer); err != nil {
-				return nil, err
-			}
-			integer, err := strconv.ParseInt(str, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("bencode: invalid integer %q: %w", str, err)
-			}
-			return integer, nil
+		kind, i, u, _, err := parseIntBytes(integerBuffer, s.opts.Strict, false)
+		if err != nil {
+			return nil, err
 		}
-		integer, err := strconv.ParseInt(str, 10, 64)
-		if err == nil {
-			return integer, nil
+		if kind == parsedUint64 {
+			return u, nil
 		}
-		uinteger, uerr := strconv.ParseUint(str, 10, 64)
-		if uerr == nil {
-			return uinteger, nil
-		}
-		return nil, fmt.Errorf("bencode: invalid integer %q: %w", str, err)
+		return i, nil
 
 	case 'l':
 		if err := s.incDepth(); err != nil {
@@ -66,7 +49,9 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 			if c == 'e' {
 				return list, nil
 			}
-			data.UnreadByte()
+			if err := data.UnreadByte(); err != nil {
+				return nil, err
+			}
 
 			value, err := s.unmarshal(data)
 			if err != nil {
@@ -94,29 +79,25 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 			if c == 'e' {
 				return dictionary, nil
 			}
-			data.UnreadByte()
+			if err := s.incElement(); err != nil {
+				return nil, err
+			}
+			if err := checkDictKeyStartByte(c, s.opts.Strict); err != nil {
+				return nil, err
+			}
+			if err := data.UnreadByte(); err != nil {
+				return nil, err
+			}
 
-			keyVal, err := s.unmarshal(data)
+			key, err := decodeStringWithState(data, s)
 			if err != nil {
 				return nil, eofToUnexpected(err)
 			}
 
-			key, ok := keyVal.(string)
-			if !ok {
-				return nil, errors.New("bencode: non-string dictionary key")
-			}
-
 			if s.opts.Strict {
-				if hasLastKey {
-					if key == lastKey {
-						return nil, fmt.Errorf("bencode: duplicate dictionary key %q", key)
-					}
-					if key < lastKey {
-						return nil, fmt.Errorf("bencode: dictionary keys not in ascending order: %q followed by %q", lastKey, key)
-					}
+				if err := checkStrictDictKeyOrder(key, &lastKey, &hasLastKey); err != nil {
+					return nil, err
 				}
-				lastKey = key
-				hasLastKey = true
 			}
 
 			value, err := s.unmarshal(data)
@@ -128,38 +109,12 @@ func (s *decodeState) unmarshal(data *bufio.Reader) (any, error) {
 		}
 
 	default:
-		if !s.opts.Strict && (ch < '0' || ch > '9') {
-			return nil, fmt.Errorf("Unexpected character: '%v'", ch)
-		}
-		data.UnreadByte()
-		lenBuf, err := readNumBytes(data, ':')
-		if err != nil {
+		if err := checkStringStartByte(ch, s.opts.Strict); err != nil {
 			return nil, err
 		}
-		if s.opts.Strict {
-			if err := validateStrictStringLength(lenBuf); err != nil {
-				return nil, err
-			}
-		}
-		stringLength, err := strconv.ParseInt(string(lenBuf), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("bencode: invalid string length %q: %w", string(lenBuf), err)
-		}
-		if err := s.checkStringLength(stringLength); err != nil {
+		if err := data.UnreadByte(); err != nil {
 			return nil, err
 		}
-
-		if peekBuf, peekErr := data.Peek(int(stringLength)); peekErr == nil {
-			str := string(peekBuf)
-			_, err = data.Discard(int(stringLength))
-			return str, err
-		}
-
-		var buf = make([]byte, stringLength)
-		if _, err = io.ReadFull(data, buf); err != nil {
-			return nil, eofToUnexpected(err)
-		}
-
-		return string(buf), nil
+		return decodeStringWithState(data, s)
 	}
 }

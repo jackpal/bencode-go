@@ -119,7 +119,7 @@ func TestUnmarshalRejectsInvalidFloatLiterals(t *testing.T) {
 }
 
 func TestTruncatedContainersReturnUnexpectedEOF(t *testing.T) {
-	for _, in := range []string{"d", "l", "d1:a", "d1:ai1e", "li1e", "5:"} {
+	for _, in := range []string{"d", "l", "i", "i1", "d1:a", "d1:ai1e", "li1e", "5:"} {
 		if _, err := Decode(strings.NewReader(in)); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("Decode(%q): got %v, want io.ErrUnexpectedEOF", in, err)
 		}
@@ -270,9 +270,21 @@ func TestRawMessageValidation(t *testing.T) {
 	if err := UnmarshalWithOptions(strings.NewReader("dl1:aei1ee"), &raw, opts); err == nil {
 		t.Fatal("expected error for list dict key in strict RawMessage")
 	}
-	// >MaxInt64 rejected in strict mode for RawMessage.
-	if err := UnmarshalWithOptions(strings.NewReader("i9223372036854775808e"), &raw, opts); err == nil {
-		t.Fatal("expected error for int64 overflow in strict RawMessage")
+	// Canonical uint64 up to MaxUint64 accepted in strict mode for RawMessage.
+	if err := UnmarshalWithOptions(strings.NewReader("i9223372036854775808e"), &raw, opts); err != nil {
+		t.Fatalf("unexpected error for canonical uint64 in strict RawMessage: %v", err)
+	}
+	if string(raw) != "i9223372036854775808e" {
+		t.Fatalf("got %q, want %q", string(raw), "i9223372036854775808e")
+	}
+	if err := UnmarshalWithOptions(strings.NewReader("i18446744073709551615e"), &raw, opts); err != nil {
+		t.Fatalf("unexpected error for MaxUint64 in strict RawMessage: %v", err)
+	}
+	// >MaxUint64 and <MinInt64 rejected in strict mode for RawMessage.
+	for _, overflow := range []string{"i18446744073709551616e", "i-9223372036854775809e"} {
+		if err := UnmarshalWithOptions(strings.NewReader(overflow), &raw, opts); err == nil {
+			t.Fatalf("expected error for %q in strict RawMessage", overflow)
+		}
 	}
 }
 

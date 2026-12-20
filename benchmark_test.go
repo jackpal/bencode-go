@@ -1,5 +1,5 @@
 // Copyright (c) 2017 Aleksey Lin <aleksey@incsw.in> (https://incsw.in)
-// MIT licence, see https://github.com/IncSW/go-bencode/LICENSE
+// MIT license, see THIRD_PARTY_NOTICES.md.
 // Adapted from https://github.com/IncSW/go-bencode
 
 package bencode

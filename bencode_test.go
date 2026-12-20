@@ -180,7 +180,7 @@ func checkUnmarshal(expected string, data any) (err error) {
 	dataValue := reflect.ValueOf(data)
 	newOne := reflect.New(reflect.TypeOf(data))
 	buf := bytes.NewBufferString(expected)
-	if err = unmarshalValue(buf, newOne); err != nil {
+	if err = Unmarshal(buf, newOne.Interface()); err != nil {
 		return
 	}
 	if err = checkFuzzyEqualValue(dataValue, newOne.Elem()); err != nil {
@@ -221,22 +221,24 @@ func TestDecode(t *testing.T) {
 func BenchmarkDecodeAll(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for _, sv := range decodeTests {
-			check(sv.s, sv.v)
+			if err := check(sv.s, sv.v); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }
 
 type structA struct {
-	A int    "a"
+	A int    `bencode:"a"`
 	B string `example:"data" bencode:"b"`
 	C string `example:"data2" bencode:"sea monster"`
 }
 
 type structNested struct {
-	T string            "t"
-	Y string            "y"
-	Q string            "q"
-	A map[string]string "a"
+	T string            `bencode:"t"`
+	Y string            `bencode:"y"`
+	Q string            `bencode:"q"`
+	A map[string]string `bencode:"a"`
 }
 
 var (
@@ -275,6 +277,36 @@ func TestUnmarshal(t *testing.T) {
 		if err := checkUnmarshal(sv.s, sv.v); err != nil {
 			t.Error(err.Error())
 		}
+	}
+}
+
+func TestLegacySingleStringTag(t *testing.T) {
+	// Construct a struct with legacy single-string tags via reflect.StructOf
+	// so go vet structtag checks stay clean while legacy tags remain covered.
+	typ := reflect.StructOf([]reflect.StructField{
+		{Name: "A", Type: reflect.TypeOf(0), Tag: reflect.StructTag("a")},
+		{Name: "B", Type: reflect.TypeOf(""), Tag: reflect.StructTag("b")},
+	})
+
+	in := reflect.New(typ).Elem()
+	in.Field(0).SetInt(10)
+	in.Field(1).SetString("foo")
+
+	var buf bytes.Buffer
+	if err := Marshal(&buf, in.Interface()); err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	const want = "d1:ai10e1:b3:fooe"
+	if buf.String() != want {
+		t.Fatalf("Marshal = %q, want %q", buf.String(), want)
+	}
+
+	out := reflect.New(typ)
+	if err := Unmarshal(&buf, out.Interface()); err != nil {
+		t.Fatalf("Unmarshal failed: %v", err)
+	}
+	if out.Elem().Field(0).Int() != 10 || out.Elem().Field(1).String() != "foo" {
+		t.Fatalf("Unmarshal = %+v, want {A:10 B:foo}", out.Elem().Interface())
 	}
 }
 
@@ -336,8 +368,8 @@ func TestMarshalWithOmitEmptyFieldEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf2 := "d3:Agei42e9:FirstName4:Jack8:LastName6:Daniele"
-	if string(buf.Bytes()) != buf2 {
-		t.Fatalf("Wrong encoding, expected first line got second line\n`%s`\n`%s`\n", buf2, string(buf.Bytes()))
+	if buf.String() != buf2 {
+		t.Fatalf("Wrong encoding, expected first line got second line\n`%s`\n`%s`\n", buf2, buf.String())
 	}
 }
 
@@ -349,21 +381,25 @@ func TestMarshalWithOmitEmptyFieldNonEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf2 := "d3:Agei42e5:Arrayl5:first6:seconde9:FirstName4:Jack7:Ignored11:Not ignored8:LastName6:Daniel9:otherName6:Whiskye"
-	if string(buf.Bytes()) != buf2 {
-		t.Fatalf("Wrong encoding, expected first line got second line\n`%s`\n`%s`\n", buf2, string(buf.Bytes()))
+	if buf.String() != buf2 {
+		t.Fatalf("Wrong encoding, expected first line got second line\n`%s`\n`%s`\n", buf2, buf.String())
 	}
 }
 
 func TestMarshalDifferentTypes(t *testing.T) {
 
 	buf := new(bytes.Buffer)
-	Marshal(buf, []byte{'1', '2', '3'})
+	if err := Marshal(buf, []byte{'1', '2', '3'}); err != nil {
+		t.Fatal(err)
+	}
 	if buf.String() != "3:123" {
 		t.Fatalf("Incorrectly encoded byte array, got %s", buf.String())
 	}
 
 	buf = new(bytes.Buffer)
-	Marshal(buf, []int{1, 2, 3})
+	if err := Marshal(buf, []int{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
 	if buf.String() != "li1ei2ei3ee" {
 		t.Fatalf("Incorrectly encoded byte array, got %s", buf.String())
 	}

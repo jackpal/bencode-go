@@ -2,35 +2,21 @@ package bencode
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
-	"math"
-	"strconv"
-	"strings"
 	"sync"
 )
 
 // Parser
 //
-// Implements parsing but not the actions.  Those are
-// carried out by the implementation of the builder interface.
-// A builder represents the object being created.
-// Calling a method like Int64(i) sets that object to i.
-// Calling a method like Elem(i) or Key(s) creates a
-// new builder for a subpiece of the object (logically,
-// a slice element or a map key).
-//
-// There are two Builders, in other files.
-// The decoder builds a generic bencode structures
-// in which maps are maps.
-// The structBuilder copies data into a possibly
-// nested data structure, using the "map keys"
-// as struct field names.
+// Implements bencode parsing for the builder interface used by Unmarshal
+// (structBuilder) and raw byte capture (RawMessage). Generic Decode uses
+// incswparse.go while sharing the same length, number, and limit helpers.
 
-// A builder is an interface implemented by clients and passed
-// to the bencode parser.  It gives clients full control over the
-// eventual representation returned by the parser.
+// A builder is an internal interface passed to the bencode parser to
+// construct the Go target representation.
 type builder interface {
 	// Set value
 	Int64(i int64)
@@ -53,8 +39,10 @@ type rawBuilder interface {
 	Raw(data []byte)
 }
 
+// Reader was the legacy input interface required by Unmarshal.
+//
 // Deprecated: This type is currently unused. It is exposed for backwards
-// compatability. The public API that previously used this type,
+// compatibility. The public API that previously used this type,
 //
 //	Unmarshal(r Reader, val any) (err error)
 //
@@ -69,218 +57,323 @@ type Reader interface {
 	io.ByteScanner
 }
 
-// Read bytes up until delim, return slice without delimiter byte.
-func readSlice(r *bufio.Reader, delim byte) (data []byte, err error) {
-	if data, err = r.ReadSlice(delim); err != nil {
-		return
-	}
-	lenData := len(data)
-	if lenData > 0 {
-		data = data[:lenData-1]
-	} else {
-		err = io.ErrUnexpectedEOF
-	}
-	return
+func isDiscardBuilder(b builder) bool {
+	sb, ok := b.(*structBuilder)
+	return ok && (sb == nil || sb.hasErr())
 }
 
-func decodeStringWithState(r *bufio.Reader, state *decodeState) (data string, err error) {
-	lenBuf, err := readNumBytes(r, ':')
+func parseStringLengthInto(r *bufio.Reader, state *decodeState, scratch *[maxNumLen]byte) ([]byte, int64, error) {
+	lenBuf, err := readNumInto(r, ':', scratch)
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
-	if state.opts.Strict {
-		if err := validateStrictStringLength(lenBuf); err != nil {
-			return "", err
-		}
-	}
-	length, err := strconv.ParseInt(string(lenBuf), 10, 64)
+	length, err := parseStringLengthBytes(lenBuf, state.opts.Strict)
 	if err != nil {
-		return "", fmt.Errorf("bencode: invalid string length %q: %w", string(lenBuf), err)
+		return nil, 0, err
 	}
 	if err := state.checkStringLength(length); err != nil {
+		return nil, 0, err
+	}
+	return lenBuf, length, nil
+}
+
+func decodeStringWithState(r *bufio.Reader, state *decodeState) (string, error) {
+	var scratch [maxNumLen]byte
+	_, length, err := parseStringLengthInto(r, state, &scratch)
+	if err != nil {
 		return "", err
 	}
-
-	// Can we peek that much data out of r?
-	if peekBuf, peekErr := r.Peek(int(length)); peekErr == nil {
-		data = string(peekBuf)
-		_, err = r.Discard(int(length))
-		return
+	if length == 0 {
+		return "", nil
 	}
 
-	var buf = make([]byte, length)
-	if _, err = io.ReadFull(r, buf); err != nil {
+	// Fast path when all bytes are already buffered (avoids fill() and preserves any pending reader error).
+	if int64(r.Buffered()) >= length {
+		peekBuf, err := r.Peek(int(length))
+		if err != nil {
+			return "", eofToUnexpected(err)
+		}
+		str := string(peekBuf)
+		if _, err := r.Discard(int(length)); err != nil {
+			return "", eofToUnexpected(err)
+		}
+		return str, nil
+	}
+
+	if length <= initialStringChunkSize {
+		buf := make([]byte, int(length))
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return "", eofToUnexpected(err)
+		}
+		return string(buf), nil
+	}
+
+	var buf bytes.Buffer
+	if _, err := io.CopyN(&buf, r, length); err != nil {
 		return "", eofToUnexpected(err)
 	}
-	data = string(buf)
-	return
+	return buf.String(), nil
 }
 
-func readRawStringBody(r *bufio.Reader, state *decodeState) ([]byte, string, error) {
-	lenBuf, err := readNumBytes(r, ':')
+func discardStringWithState(r *bufio.Reader, state *decodeState) error {
+	var scratch [maxNumLen]byte
+	_, length, err := parseStringLengthInto(r, state, &scratch)
 	if err != nil {
-		return nil, "", err
+		return err
 	}
-	if state.opts.Strict {
-		if err := validateStrictStringLength(lenBuf); err != nil {
-			return nil, "", err
+	if length == 0 {
+		return nil
+	}
+	if _, err := io.CopyN(io.Discard, r, length); err != nil {
+		return eofToUnexpected(err)
+	}
+	return nil
+}
+
+func appendRawStringBody(r *bufio.Reader, state *decodeState, dst *bytes.Buffer, needKey bool) (string, error) {
+	var scratch [maxNumLen]byte
+	lenBuf, strLen, err := parseStringLengthInto(r, state, &scratch)
+	if err != nil {
+		return "", err
+	}
+	dst.Write(lenBuf)
+	dst.WriteByte(':')
+	bodyStart := dst.Len()
+	if strLen > 0 {
+		if _, err := io.CopyN(dst, r, strLen); err != nil {
+			return "", eofToUnexpected(err)
 		}
 	}
-	strLen, err := strconv.ParseInt(string(lenBuf), 10, 64)
-	if err != nil {
-		return nil, "", fmt.Errorf("bencode: invalid string length %q: %w", string(lenBuf), err)
+	if needKey {
+		return string(dst.Bytes()[bodyStart:]), nil
 	}
-	if err := state.checkStringLength(strLen); err != nil {
-		return nil, "", err
-	}
-	totalLen := len(lenBuf) + 1 + int(strLen)
-	raw := make([]byte, totalLen)
-	copy(raw, lenBuf)
-	raw[len(lenBuf)] = ':'
-	if _, err := io.ReadFull(r, raw[len(lenBuf)+1:]); err != nil {
-		return nil, "", eofToUnexpected(err)
-	}
-	return raw, string(raw[len(lenBuf)+1:]), nil
+	return "", nil
 }
 
-func readRawStringKey(r *bufio.Reader, state *decodeState) ([]byte, string, error) {
+func appendRawStringKey(r *bufio.Reader, firstByte byte, state *decodeState, dst *bytes.Buffer) (string, error) {
 	if err := state.incElement(); err != nil {
-		return nil, "", err
+		return "", err
 	}
-	c, err := r.ReadByte()
-	if err != nil {
-		return nil, "", err
-	}
-	if (c < '0' || c > '9') && !(state.opts.Strict && (c == '+' || c == '-')) {
-		return nil, "", errors.New("bencode: non-string dictionary key")
+	if err := checkDictKeyStartByte(firstByte, state.opts.Strict); err != nil {
+		return "", err
 	}
 	if err := r.UnreadByte(); err != nil {
-		return nil, "", err
+		return "", err
 	}
-	return readRawStringBody(r, state)
+	return appendRawStringBody(r, state, dst, state.opts.Strict)
 }
 
-func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
-	if err := state.incElement(); err != nil {
-		return nil, err
-	}
+func appendRawValue(r *bufio.Reader, state *decodeState, dst *bytes.Buffer) error {
 	c, err := r.ReadByte()
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if err := state.incElement(); err != nil {
+		return err
 	}
 	switch {
-	case c >= '0' && c <= '9':
-		if err := r.UnreadByte(); err != nil {
-			return nil, err
-		}
-		raw, _, err := readRawStringBody(r, state)
-		return raw, err
-
 	case c == 'i':
-		buf, err := readNumBytes(r, 'e')
+		var scratch [maxNumLen]byte
+		buf, err := readNumInto(r, 'e', &scratch)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if state.opts.Strict {
-			if err := validateStrictInteger(buf); err != nil {
-				return nil, err
-			}
-			if _, err := strconv.ParseInt(string(buf), 10, 64); err != nil {
-				return nil, fmt.Errorf("bencode: invalid integer %q: %w", string(buf), err)
-			}
-		} else {
-			str := string(buf)
-			if _, err := strconv.ParseInt(str, 10, 64); err != nil {
-				if _, err := strconv.ParseUint(str, 10, 64); err != nil {
-					if _, err := parseLegacyFloat(str); err != nil {
-						return nil, err
-					}
-				}
-			}
+		if _, _, _, _, err := parseIntBytes(buf, state.opts.Strict, true); err != nil {
+			return err
 		}
-		raw := make([]byte, 1+len(buf)+1)
-		raw[0] = 'i'
-		copy(raw[1:], buf)
-		raw[len(raw)-1] = 'e'
-		return raw, nil
+		dst.WriteByte('i')
+		dst.Write(buf)
+		dst.WriteByte('e')
+		return nil
 
 	case c == 'l':
 		if err := state.incDepth(); err != nil {
-			return nil, err
+			return err
 		}
 		defer state.decDepth()
 
-		var raw []byte
-		raw = append(raw, 'l')
+		dst.WriteByte('l')
 		for {
 			next, err := r.ReadByte()
 			if err != nil {
-				return nil, eofToUnexpected(err)
+				return eofToUnexpected(err)
 			}
 			if next == 'e' {
-				raw = append(raw, 'e')
-				return raw, nil
+				dst.WriteByte('e')
+				return nil
 			}
 			if err := r.UnreadByte(); err != nil {
-				return nil, err
+				return err
 			}
-			elemRaw, err := readRawValue(r, state)
-			if err != nil {
-				return nil, eofToUnexpected(err)
+			if err := appendRawValue(r, state, dst); err != nil {
+				return eofToUnexpected(err)
 			}
-			raw = append(raw, elemRaw...)
 		}
 
 	case c == 'd':
 		if err := state.incDepth(); err != nil {
-			return nil, err
+			return err
 		}
 		defer state.decDepth()
 
-		var raw []byte
-		raw = append(raw, 'd')
+		dst.WriteByte('d')
 		var lastKey string
 		var hasLastKey bool
 
 		for {
 			next, err := r.ReadByte()
 			if err != nil {
-				return nil, eofToUnexpected(err)
+				return eofToUnexpected(err)
 			}
 			if next == 'e' {
-				raw = append(raw, 'e')
-				return raw, nil
+				dst.WriteByte('e')
+				return nil
 			}
-			if err := r.UnreadByte(); err != nil {
-				return nil, err
-			}
-			keyRaw, key, err := readRawStringKey(r, state)
+			key, err := appendRawStringKey(r, next, state, dst)
 			if err != nil {
-				return nil, eofToUnexpected(err)
+				return eofToUnexpected(err)
 			}
 			if state.opts.Strict {
-				if hasLastKey {
-					if key == lastKey {
-						return nil, fmt.Errorf("bencode: duplicate dictionary key %q", key)
-					}
-					if key < lastKey {
-						return nil, fmt.Errorf("bencode: dictionary keys not in ascending order: %q followed by %q", lastKey, key)
-					}
+				if err := checkStrictDictKeyOrder(key, &lastKey, &hasLastKey); err != nil {
+					return err
 				}
-				lastKey = key
-				hasLastKey = true
 			}
-			valRaw, err := readRawValue(r, state)
-			if err != nil {
-				return nil, eofToUnexpected(err)
+			if err := appendRawValue(r, state, dst); err != nil {
+				return eofToUnexpected(err)
 			}
-			raw = append(raw, keyRaw...)
-			raw = append(raw, valRaw...)
 		}
 
 	default:
-		return nil, fmt.Errorf("Unexpected character: '%v'", c)
+		if err := checkStringStartByte(c, state.opts.Strict); err != nil {
+			return err
+		}
+		if err := r.UnreadByte(); err != nil {
+			return err
+		}
+		_, err := appendRawStringBody(r, state, dst, false)
+		return err
 	}
+}
+
+func readRawValue(r *bufio.Reader, state *decodeState) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := appendRawValue(r, state, &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// validateRawMessage iteratively verifies that raw contains exactly one valid,
+// non-empty bencode value (in non-strict mode, preserving legacy RawMessage
+// payloads such as BitTorrent info dictionaries) without recursion or copying.
+func validateRawMessage(raw []byte) error {
+	if len(raw) == 0 {
+		return errors.New("bencode: cannot marshal empty RawMessage")
+	}
+
+	// Container stack entries:
+	//   'l' = inside list (expecting value or 'e')
+	//   'k' = inside dict expecting key or 'e'
+	//   'v' = inside dict expecting value (cannot be 'e')
+	var stack []byte
+	pos := 0
+
+	for {
+		if len(stack) > 0 {
+			top := stack[len(stack)-1]
+			if pos >= len(raw) {
+				return fmt.Errorf("bencode: invalid RawMessage: %w", io.ErrUnexpectedEOF)
+			}
+			if raw[pos] == 'e' {
+				if top == 'v' {
+					return fmt.Errorf("bencode: invalid RawMessage: unexpected character %q", raw[pos])
+				}
+				pos++
+				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
+					break
+				}
+				if stack[len(stack)-1] == 'v' {
+					stack[len(stack)-1] = 'k'
+				}
+				continue
+			}
+		}
+
+		if pos >= len(raw) {
+			return fmt.Errorf("bencode: invalid RawMessage: %w", io.ErrUnexpectedEOF)
+		}
+		expectKey := len(stack) > 0 && stack[len(stack)-1] == 'k'
+		c := raw[pos]
+		if expectKey {
+			if err := checkDictKeyStartByte(c, false); err != nil {
+				return fmt.Errorf("bencode: invalid RawMessage: %w", err)
+			}
+		}
+
+		switch {
+		case c >= '0' && c <= '9':
+			window := raw[pos:min(len(raw), pos+maxNumLen+1)]
+			colon := bytes.IndexByte(window, ':')
+			if colon < 0 {
+				if len(raw)-pos > maxNumLen {
+					return fmt.Errorf("bencode: invalid RawMessage: number representation exceeds max length limit of %d bytes", maxNumLen)
+				}
+				return fmt.Errorf("bencode: invalid RawMessage: %w", io.ErrUnexpectedEOF)
+			}
+			strLen, err := parseStringLengthBytes(raw[pos:pos+colon], false)
+			if err != nil {
+				return fmt.Errorf("bencode: invalid RawMessage: %w", err)
+			}
+			pos += colon + 1
+			if strLen > int64(len(raw)-pos) {
+				return fmt.Errorf("bencode: invalid RawMessage: %w", io.ErrUnexpectedEOF)
+			}
+			pos += int(strLen)
+
+		case c == 'i':
+			pos++
+			window := raw[pos:min(len(raw), pos+maxNumLen+1)]
+			end := bytes.IndexByte(window, 'e')
+			if end < 0 {
+				if len(raw)-pos > maxNumLen {
+					return fmt.Errorf("bencode: invalid RawMessage: number representation exceeds max length limit of %d bytes", maxNumLen)
+				}
+				return fmt.Errorf("bencode: invalid RawMessage: %w", io.ErrUnexpectedEOF)
+			}
+			if _, _, _, _, err := parseIntBytes(raw[pos:pos+end], false, true); err != nil {
+				return fmt.Errorf("bencode: invalid RawMessage: %w", err)
+			}
+			pos += end + 1
+
+		case c == 'l':
+			pos++
+			stack = append(stack, 'l')
+			continue
+
+		case c == 'd':
+			pos++
+			stack = append(stack, 'k')
+			continue
+
+		default:
+			return fmt.Errorf("bencode: invalid RawMessage: unexpected character %q", c)
+		}
+
+		if len(stack) == 0 {
+			break
+		}
+		if stack[len(stack)-1] == 'k' {
+			stack[len(stack)-1] = 'v'
+		} else if stack[len(stack)-1] == 'v' {
+			stack[len(stack)-1] = 'k'
+		}
+	}
+
+	if pos != len(raw) {
+		return errors.New("bencode: trailing data in RawMessage")
+	}
+	return nil
 }
 
 func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err error) {
@@ -295,27 +388,14 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 	}
 
 	var c byte
-	if err = state.incElement(); err != nil {
-		goto exit
-	}
 	c, err = r.ReadByte()
 	if err != nil {
 		goto exit
 	}
+	if err = state.incElement(); err != nil {
+		goto exit
+	}
 	switch {
-	case c >= '0' && c <= '9':
-		// String
-		err = r.UnreadByte()
-		if err != nil {
-			goto exit
-		}
-		var str string
-		str, err = decodeStringWithState(r, state)
-		if err != nil {
-			goto exit
-		}
-		build.String(str)
-
 	case c == 'd':
 		// dictionary
 		if err = state.incDepth(); err != nil {
@@ -335,6 +415,12 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 			if c == 'e' {
 				break
 			}
+			if err = state.incElement(); err != nil {
+				goto exit
+			}
+			if err = checkDictKeyStartByte(c, state.opts.Strict); err != nil {
+				goto exit
+			}
 			err = r.UnreadByte()
 			if err != nil {
 				goto exit
@@ -346,18 +432,9 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 				goto exit
 			}
 			if state.opts.Strict {
-				if hasLastKey {
-					if key == lastKey {
-						err = fmt.Errorf("bencode: duplicate dictionary key %q", key)
-						goto exit
-					}
-					if key < lastKey {
-						err = fmt.Errorf("bencode: dictionary keys not in ascending order: %q followed by %q", lastKey, key)
-						goto exit
-					}
+				if err = checkStrictDictKeyOrder(key, &lastKey, &hasLastKey); err != nil {
+					goto exit
 				}
-				lastKey = key
-				hasLastKey = true
 			}
 			err = parseFromReader(r, build.Key(key), state)
 			if err != nil {
@@ -367,37 +444,27 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 		}
 
 	case c == 'i':
+		var scratch [maxNumLen]byte
 		var buf []byte
-		buf, err = readNumBytes(r, 'e')
+		buf, err = readNumInto(r, 'e', &scratch)
 		if err != nil {
 			goto exit
 		}
-		if state.opts.Strict {
-			if err = validateStrictInteger(buf); err != nil {
-				goto exit
-			}
-			var i int64
-			i, err = strconv.ParseInt(string(buf), 10, 64)
-			if err != nil {
-				err = fmt.Errorf("bencode: invalid integer %q: %w", string(buf), err)
-				goto exit
-			}
+		var kind parsedIntKind
+		var i int64
+		var u uint64
+		var f float64
+		kind, i, u, f, err = parseIntBytes(buf, state.opts.Strict, true)
+		if err != nil {
+			goto exit
+		}
+		switch kind {
+		case parsedInt64:
 			build.Int64(i)
-		} else {
-			str := string(buf)
-			var i int64
-			var i2 uint64
-			if i, err = strconv.ParseInt(str, 10, 64); err == nil {
-				build.Int64(i)
-			} else if i2, err = strconv.ParseUint(str, 10, 64); err == nil {
-				build.Uint64(i2)
-			} else if f, ferr := parseLegacyFloat(str); ferr == nil {
-				err = nil
-				build.Float64(f)
-			} else {
-				err = ferr
-				goto exit
-			}
+		case parsedUint64:
+			build.Uint64(u)
+		case parsedFloat64:
+			build.Float64(f)
 		}
 
 	case c == 'l':
@@ -424,13 +491,33 @@ func parseFromReader(r *bufio.Reader, build builder, state *decodeState) (err er
 			}
 			err = parseFromReader(r, build.Elem(n), state)
 			if err != nil {
+				if sb, ok := build.(*structBuilder); ok {
+					sb.truncateSlice(n)
+				}
 				err = eofToUnexpected(err)
 				goto exit
 			}
 			n++
 		}
+
 	default:
-		err = fmt.Errorf("Unexpected character: '%v'", c)
+		if err = checkStringStartByte(c, state.opts.Strict); err != nil {
+			goto exit
+		}
+		err = r.UnreadByte()
+		if err != nil {
+			goto exit
+		}
+		if isDiscardBuilder(build) {
+			err = discardStringWithState(r, state)
+			goto exit
+		}
+		var str string
+		str, err = decodeStringWithState(r, state)
+		if err != nil {
+			goto exit
+		}
+		build.String(str)
 	}
 exit:
 	if err == nil {
@@ -442,8 +529,7 @@ exit:
 // Parse parses the bencode stream and makes calls to
 // the builder to construct a parsed representation.
 func parse(reader io.Reader, builder builder, state *decodeState) (err error) {
-	// Check to see if the reader already fulfills the bufio.Reader interface.
-	// Wrap it in a bufio.Reader if it doesn't.
+	// Reuse reader if it is already a *bufio.Reader; wrap it otherwise.
 	r, ok := reader.(*bufio.Reader)
 	if !ok {
 		r = newBufioReader(reader)
@@ -451,17 +537,6 @@ func parse(reader io.Reader, builder builder, state *decodeState) (err error) {
 	}
 
 	return parseFromReader(r, builder, state)
-}
-
-func parseLegacyFloat(str string) (float64, error) {
-	if strings.ContainsRune(str, '_') {
-		return 0, fmt.Errorf("bencode: bad integer %q", str)
-	}
-	f, err := strconv.ParseFloat(str, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, fmt.Errorf("bencode: bad integer %q", str)
-	}
-	return f, nil
 }
 
 func eofToUnexpected(err error) error {

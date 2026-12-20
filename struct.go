@@ -10,7 +10,6 @@
 package bencode
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -18,14 +17,24 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 type structBuilder struct {
 	val reflect.Value
 
-	// if map_ != nil, write val to map_[key] on each change
-	map_ reflect.Value
-	key  reflect.Value
+	// if map_ != nil, Flush writes mapVal to map_[key] when wrote is true.
+	map_   reflect.Value
+	key    reflect.Value
+	mapVal reflect.Value
+
+	// if iface.IsValid(), Flush writes val into iface (used when decoding
+	// lists or dicts into an empty interface).
+	iface reflect.Value
+
+	// wrote records whether a compatible value was written to val so Flush
+	// skips committing untouched zero entries into maps on type mismatches.
+	wrote bool
 
 	// errp is shared by a builder and all of its sub-builders. The first
 	// error recorded (e.g. an integer or float that does not fit its
@@ -39,58 +48,34 @@ func (b *structBuilder) setErr(err error) {
 	}
 }
 
+func (b *structBuilder) hasErr() bool {
+	return b != nil && b.errp != nil && *b.errp != nil
+}
+
 var nobuilder *structBuilder
 
 var rawMessageType = reflect.TypeOf(RawMessage(nil))
 
 func (b *structBuilder) wantsRaw() bool {
-	if b == nil {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
 		return false
 	}
-	v := b.val
-	if !v.IsValid() {
-		return false
-	}
-	if v.Type() == rawMessageType {
-		return true
-	}
-	if v.Kind() == reflect.Ptr && v.Type().Elem() == rawMessageType {
-		return true
-	}
-	return false
+	return elemType(b.val.Type()) == rawMessageType
 }
 
 func (b *structBuilder) Raw(data []byte) {
-	if b == nil {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
 		return
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	rawVal := reflect.ValueOf(RawMessage(cp))
+	rawVal := reflect.ValueOf(RawMessage(data))
 
 	v := b.val
-	if !v.IsValid() {
-		b.val = rawVal
-		return
-	}
 	if v.Kind() == reflect.Ptr {
-		if v.CanSet() {
-			if v.IsNil() {
-				ptr := reflect.New(rawMessageType)
-				ptr.Elem().Set(rawVal)
-				v.Set(ptr)
-			} else {
-				v.Elem().Set(rawVal)
-			}
-		} else if !v.IsNil() {
-			v.Elem().Set(rawVal)
-		}
-		return
+		v = b.derefVal()
 	}
-	if v.CanSet() {
+	if v.IsValid() && v.CanSet() {
 		v.Set(rawVal)
-	} else {
-		b.val = rawVal
+		b.wrote = true
 	}
 }
 
@@ -102,24 +87,43 @@ func isfloat(v reflect.Value) bool {
 	return false
 }
 
+// elemType follows pointer types to the underlying non-pointer type.
+// It returns nil for cyclic pointer types (e.g. type P *P).
 func elemType(t reflect.Type) reflect.Type {
-	for t != nil && t.Kind() == reflect.Ptr {
-		t = t.Elem()
+	slow, fast := t, t
+	for fast != nil && fast.Kind() == reflect.Ptr {
+		fast = fast.Elem()
+		if fast == nil || fast.Kind() != reflect.Ptr {
+			return fast
+		}
+		fast = fast.Elem()
+		slow = slow.Elem()
+		if fast == slow {
+			return nil
+		}
 	}
-	return t
+	return fast
 }
 
 func isByteSliceType(t reflect.Type) bool {
 	return t != nil && t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
 }
 
-func acceptsNumericKind(k reflect.Kind) bool {
-	switch k {
+func isEmptyInterface(t reflect.Type) bool {
+	return t != nil && t.Kind() == reflect.Interface && t.NumMethod() == 0
+}
+
+func acceptsNumericType(t reflect.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-		reflect.Float32, reflect.Float64,
-		reflect.Interface:
+		reflect.Float32, reflect.Float64:
 		return true
+	case reflect.Interface:
+		return t.NumMethod() == 0
 	}
 	return false
 }
@@ -128,11 +132,14 @@ func acceptsStringType(t reflect.Type) bool {
 	if t == nil {
 		return false
 	}
-	return t.Kind() == reflect.String || t.Kind() == reflect.Interface || isByteSliceType(t)
+	return t.Kind() == reflect.String || isEmptyInterface(t) || isByteSliceType(t)
 }
 
 func (b *structBuilder) derefVal() reflect.Value {
 	v := b.val
+	if !v.IsValid() || elemType(v.Type()) == nil {
+		return reflect.Value{}
+	}
 	for v.Kind() == reflect.Ptr {
 		if v.IsNil() {
 			if !v.CanSet() {
@@ -145,6 +152,64 @@ func (b *structBuilder) derefVal() reflect.Value {
 	return v
 }
 
+func checkIntOverflow(t reflect.Type, i int64) error {
+	switch t.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if reflect.Zero(t).OverflowInt(i) {
+			return fmt.Errorf("bencode: integer %d overflows %s", i, t)
+		}
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if i < 0 || reflect.Zero(t).OverflowUint(uint64(i)) {
+			return fmt.Errorf("bencode: integer %d overflows %s", i, t)
+		}
+	case reflect.Float32, reflect.Float64:
+		f := float64(i)
+		if reflect.Zero(t).OverflowFloat(f) {
+			return fmt.Errorf("bencode: float %g overflows %s", f, t)
+		}
+	}
+	return nil
+}
+
+func checkUintOverflow(t reflect.Type, i uint64) error {
+	switch t.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if i > math.MaxInt64 || reflect.Zero(t).OverflowInt(int64(i)) {
+			return fmt.Errorf("bencode: integer %d overflows %s", i, t)
+		}
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if reflect.Zero(t).OverflowUint(i) {
+			return fmt.Errorf("bencode: integer %d overflows %s", i, t)
+		}
+	case reflect.Float32, reflect.Float64:
+		f := float64(i)
+		if reflect.Zero(t).OverflowFloat(f) {
+			return fmt.Errorf("bencode: float %g overflows %s", f, t)
+		}
+	}
+	return nil
+}
+
+func checkFloatOverflow(t reflect.Type, f float64) error {
+	switch t.Kind() {
+	case reflect.Float32, reflect.Float64:
+		if math.IsNaN(f) || math.IsInf(f, 0) || reflect.Zero(t).OverflowFloat(f) {
+			return fmt.Errorf("bencode: float %g overflows %s", f, t)
+		}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if math.IsNaN(f) || math.IsInf(f, 0) || f >= math.Exp2(63) || f < -math.Exp2(63) {
+			return fmt.Errorf("bencode: float %g overflows %s", f, t)
+		}
+		return checkIntOverflow(t, int64(f))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f >= math.Exp2(64) {
+			return fmt.Errorf("bencode: float %g overflows %s", f, t)
+		}
+		return checkUintOverflow(t, uint64(f))
+	}
+	return nil
+}
+
 func (b *structBuilder) setfloat(v reflect.Value, f float64) {
 	switch v.Kind() {
 	case reflect.Float32, reflect.Float64:
@@ -153,6 +218,7 @@ func (b *structBuilder) setfloat(v reflect.Value, f float64) {
 			return
 		}
 		v.SetFloat(f)
+		b.wrote = true
 	}
 }
 
@@ -164,14 +230,19 @@ func (b *structBuilder) setint(val reflect.Value, i int64) {
 			return
 		}
 		v.SetInt(i)
+		b.wrote = true
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		if i < 0 || v.OverflowUint(uint64(i)) {
 			b.setErr(fmt.Errorf("bencode: integer %d overflows %s", i, v.Type()))
 			return
 		}
 		v.SetUint(uint64(i))
+		b.wrote = true
 	case reflect.Interface:
-		v.Set(reflect.ValueOf(i))
+		if v.Type().NumMethod() == 0 {
+			v.Set(reflect.ValueOf(i))
+			b.wrote = true
+		}
 	default:
 		// Ignore mismatched types gracefully without panicking.
 	}
@@ -185,14 +256,19 @@ func (b *structBuilder) setuint(val reflect.Value, i uint64) {
 			return
 		}
 		v.SetInt(int64(i))
+		b.wrote = true
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		if v.OverflowUint(i) {
 			b.setErr(fmt.Errorf("bencode: integer %d overflows %s", i, v.Type()))
 			return
 		}
 		v.SetUint(i)
+		b.wrote = true
 	case reflect.Interface:
-		v.Set(reflect.ValueOf(i))
+		if v.Type().NumMethod() == 0 {
+			v.Set(reflect.ValueOf(i))
+			b.wrote = true
+		}
 	default:
 		// Ignore mismatched types gracefully without panicking.
 	}
@@ -201,35 +277,31 @@ func (b *structBuilder) setuint(val reflect.Value, i uint64) {
 // If updating b.val is not enough to update the original,
 // copy a changed b.val out to the original.
 func (b *structBuilder) Flush() {
-	if b == nil || (b.errp != nil && *b.errp != nil) {
+	if b == nil || !b.wrote || (b.errp != nil && *b.errp != nil) {
 		return
 	}
+	if b.iface.IsValid() {
+		b.iface.Set(b.val)
+	}
 	if b.map_.IsValid() {
-		b.map_.SetMapIndex(b.key, b.val)
+		b.map_.SetMapIndex(b.key, b.mapVal)
 	}
-}
-
-func (b *structBuilder) ensureSettable(fallback reflect.Value) bool {
-	if !b.val.IsValid() {
-		b.val = fallback
-		return true
-	}
-	if b.val.Kind() != reflect.Ptr && !b.val.CanSet() {
-		b.val = reflect.New(b.val.Type()).Elem()
-	}
-	return true
 }
 
 func (b *structBuilder) Int64(i int64) {
-	if b == nil {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
 		return
 	}
-	if b.val.IsValid() && !acceptsNumericKind(elemType(b.val.Type()).Kind()) {
+	et := elemType(b.val.Type())
+	if !acceptsNumericType(et) {
 		return
 	}
-	b.ensureSettable(reflect.ValueOf(&i).Elem())
+	if err := checkIntOverflow(et, i); err != nil {
+		b.setErr(err)
+		return
+	}
 	v := b.derefVal()
-	if !v.IsValid() {
+	if !v.IsValid() || !v.CanSet() {
 		return
 	}
 	if isfloat(v) {
@@ -240,15 +312,19 @@ func (b *structBuilder) Int64(i int64) {
 }
 
 func (b *structBuilder) Uint64(i uint64) {
-	if b == nil {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
 		return
 	}
-	if b.val.IsValid() && !acceptsNumericKind(elemType(b.val.Type()).Kind()) {
+	et := elemType(b.val.Type())
+	if !acceptsNumericType(et) {
 		return
 	}
-	b.ensureSettable(reflect.ValueOf(&i).Elem())
+	if err := checkUintOverflow(et, i); err != nil {
+		b.setErr(err)
+		return
+	}
 	v := b.derefVal()
-	if !v.IsValid() {
+	if !v.IsValid() || !v.CanSet() {
 		return
 	}
 	if isfloat(v) {
@@ -259,95 +335,135 @@ func (b *structBuilder) Uint64(i uint64) {
 }
 
 func (b *structBuilder) Float64(f float64) {
-	if b == nil {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
 		return
 	}
-	if b.val.IsValid() && !acceptsNumericKind(elemType(b.val.Type()).Kind()) {
+	et := elemType(b.val.Type())
+	if !acceptsNumericType(et) {
 		return
 	}
-	b.ensureSettable(reflect.ValueOf(&f).Elem())
+	if err := checkFloatOverflow(et, f); err != nil {
+		b.setErr(err)
+		return
+	}
 	v := b.derefVal()
-	if !v.IsValid() {
+	if !v.IsValid() || !v.CanSet() {
 		return
 	}
 	switch v.Kind() {
 	case reflect.Float32, reflect.Float64:
 		b.setfloat(v, f)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		if math.IsNaN(f) || math.IsInf(f, 0) || f >= math.Exp2(63) || f < -math.Exp2(63) {
-			b.setErr(fmt.Errorf("bencode: float %g overflows %s", f, v.Type()))
-			return
-		}
 		b.setint(v, int64(f))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f >= math.Exp2(64) {
-			b.setErr(fmt.Errorf("bencode: float %g overflows %s", f, v.Type()))
-			return
-		}
 		b.setuint(v, uint64(f))
 	case reflect.Interface:
-		v.Set(reflect.ValueOf(f))
+		if v.Type().NumMethod() == 0 {
+			v.Set(reflect.ValueOf(f))
+			b.wrote = true
+		}
 	}
 }
 
 func (b *structBuilder) String(s string) {
-	if b == nil {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
 		return
 	}
-	if b.val.IsValid() && !acceptsStringType(elemType(b.val.Type())) {
+	if !acceptsStringType(elemType(b.val.Type())) {
 		return
 	}
-	if !b.val.IsValid() {
-		b.val = reflect.ValueOf(s)
+	v := b.derefVal()
+	if !v.IsValid() || !v.CanSet() {
 		return
 	}
-	if b.val.Kind() == reflect.Interface && !b.val.CanSet() {
-		b.val = reflect.ValueOf(s)
+	switch {
+	case v.Kind() == reflect.String:
+		v.SetString(s)
+		b.wrote = true
+	case isByteSliceType(v.Type()):
+		bs := reflect.MakeSlice(v.Type(), len(s), len(s))
+		reflect.Copy(bs, reflect.ValueOf(s))
+		v.Set(bs)
+		b.wrote = true
+	case v.Kind() == reflect.Interface:
+		if v.Type().NumMethod() == 0 {
+			v.Set(reflect.ValueOf(s))
+			b.wrote = true
+		}
+	}
+}
+
+var (
+	anySliceType = reflect.TypeOf([]any(nil))
+	anyMapType   = reflect.TypeOf(map[string]any(nil))
+)
+
+func (b *structBuilder) Array() {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
+		return
+	}
+	et := elemType(b.val.Type())
+	if et == nil {
+		return
+	}
+	if isEmptyInterface(et) {
+		v := b.derefVal()
+		if !v.IsValid() || !v.CanSet() {
+			return
+		}
+		s := reflect.New(anySliceType).Elem()
+		s.Set(reflect.MakeSlice(anySliceType, 0, 0))
+		b.iface = v
+		b.val = s
+		b.wrote = true
+		return
+	}
+	if et.Kind() != reflect.Slice && et.Kind() != reflect.Array {
 		return
 	}
 	v := b.derefVal()
 	if !v.IsValid() {
 		return
 	}
-	switch {
-	case v.Kind() == reflect.String:
-		if !v.CanSet() {
-			x := ""
-			v = reflect.ValueOf(&x).Elem()
-		}
-		v.SetString(s)
-	case isByteSliceType(v.Type()):
-		bs := reflect.MakeSlice(v.Type(), len(s), len(s))
-		reflect.Copy(bs, reflect.ValueOf([]byte(s)))
-		v.Set(bs)
-	case v.Kind() == reflect.Interface:
+	switch v.Kind() {
+	case reflect.Slice:
 		if v.CanSet() {
-			v.Set(reflect.ValueOf(s))
-		} else {
-			b.val = reflect.ValueOf(s)
+			if v.IsNil() {
+				v.Set(reflect.MakeSlice(v.Type(), 0, 0))
+			} else {
+				v.Clear()
+				v.SetLen(0)
+			}
+		}
+	case reflect.Array:
+		if v.CanSet() {
+			v.SetZero()
 		}
 	}
+	b.wrote = true
 }
 
-func (b *structBuilder) Array() {
-	if b == nil || !b.val.IsValid() {
+func (b *structBuilder) truncateSlice(n int) {
+	if b == nil || !b.val.IsValid() || n < 0 {
 		return
 	}
-	if elemType(b.val.Type()).Kind() != reflect.Slice {
+	et := elemType(b.val.Type())
+	if et == nil || et.Kind() != reflect.Slice {
 		return
 	}
 	v := b.derefVal()
-	if v.Kind() == reflect.Slice && v.IsNil() {
-		v.Set(reflect.MakeSlice(v.Type(), 0, 8))
+	if v.IsValid() && v.Kind() == reflect.Slice && v.CanSet() && v.Len() > n {
+		v.Slice(n, v.Len()).Clear()
+		v.SetLen(n)
 	}
 }
 
 func (b *structBuilder) Elem(i int) builder {
-	if b == nil || i < 0 || !b.val.IsValid() {
+	if b == nil || b.hasErr() || i < 0 || !b.val.IsValid() {
 		return nobuilder
 	}
 	et := elemType(b.val.Type())
-	if et.Kind() != reflect.Array && et.Kind() != reflect.Slice {
+	if et == nil || (et.Kind() != reflect.Array && et.Kind() != reflect.Slice) {
 		return nobuilder
 	}
 	v := b.derefVal()
@@ -374,7 +490,11 @@ func (b *structBuilder) Elem(i int) builder {
 			v.Set(nv)
 		}
 		if v.Len() <= i && i < v.Cap() {
+			oldLen := v.Len()
 			v.SetLen(i + 1)
+			for j := oldLen; j <= i; j++ {
+				v.Index(j).SetZero()
+			}
 		}
 		if i < v.Len() {
 			return &structBuilder{val: v.Index(i), errp: b.errp}
@@ -384,60 +504,92 @@ func (b *structBuilder) Elem(i int) builder {
 }
 
 func (b *structBuilder) Map() {
-	if b == nil || !b.val.IsValid() {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
 		return
 	}
 	et := elemType(b.val.Type())
-	if et.Kind() != reflect.Struct && et.Kind() != reflect.Map {
+	if et == nil {
+		return
+	}
+	if isEmptyInterface(et) {
+		v := b.derefVal()
+		if !v.IsValid() || !v.CanSet() {
+			return
+		}
+		m := reflect.MakeMap(anyMapType)
+		b.iface = v
+		b.val = m
+		b.wrote = true
+		return
+	}
+	if et.Kind() != reflect.Struct && (et.Kind() != reflect.Map || et.Key().Kind() != reflect.String) {
 		return
 	}
 	v := b.derefVal()
-	if v.Kind() == reflect.Map && v.IsNil() {
+	if !v.IsValid() {
+		return
+	}
+	if v.Kind() == reflect.Map && v.IsNil() && v.CanSet() {
 		v.Set(reflect.MakeMap(v.Type()))
 	}
+	b.wrote = true
 }
 
 func (b *structBuilder) Key(k string) builder {
-	if b == nil || !b.val.IsValid() {
+	if b == nil || b.hasErr() || !b.val.IsValid() {
 		return nobuilder
 	}
-	switch v := reflect.Indirect(b.val); v.Kind() {
+	et := elemType(b.val.Type())
+	if et == nil || (et.Kind() != reflect.Struct && (et.Kind() != reflect.Map || et.Key().Kind() != reflect.String)) {
+		return nobuilder
+	}
+	v := b.derefVal()
+	if !v.IsValid() {
+		return nobuilder
+	}
+	switch v.Kind() {
 	case reflect.Struct:
 		t := v.Type()
-		// Case-insensitive field lookup.
-		k = strings.ToLower(k)
+		// Pass 1: exact byte match on effective key (preserves case-sensitive and raw byte tags).
 		for i := 0; i < t.NumField(); i++ {
 			field := t.Field(i)
 			if field.PkgPath != "" {
 				continue
 			}
-			key := bencodeKey(field, nil)
-			if key == "-" {
+			key, skip := bencodeKey(field, nil)
+			if skip {
 				continue
 			}
-			if strings.ToLower(key) == k ||
-				strings.ToLower(field.Name) == k {
+			if key == k {
 				return &structBuilder{val: v.Field(i), errp: b.errp}
+			}
+		}
+		// Pass 2: UTF-8 case-insensitive fallback on effective key only (matching encoding/json).
+		if utf8.ValidString(k) {
+			for i := 0; i < t.NumField(); i++ {
+				field := t.Field(i)
+				if field.PkgPath != "" {
+					continue
+				}
+				key, skip := bencodeKey(field, nil)
+				if skip || !utf8.ValidString(key) {
+					continue
+				}
+				if strings.EqualFold(key, k) {
+					return &structBuilder{val: v.Field(i), errp: b.errp}
+				}
 			}
 		}
 	case reflect.Map:
 		t := v.Type()
-		if t.Key() != reflect.TypeOf(k) {
-			break
-		}
-		key := reflect.ValueOf(k)
-		elem := v.MapIndex(key)
+		key := reflect.ValueOf(k).Convert(t.Key())
 		val := reflect.New(t.Elem()).Elem()
-		if elem.IsValid() {
+		if elem := v.MapIndex(key); elem.IsValid() && t.Elem().Kind() != reflect.Slice {
 			val.Set(elem)
 		}
-		return &structBuilder{val: val, map_: v, key: key, errp: b.errp}
+		return &structBuilder{val: val, map_: v, key: key, mapVal: val, errp: b.errp}
 	}
 	return nobuilder
-}
-
-func unmarshalValue(r io.Reader, v reflect.Value) (err error) {
-	return unmarshalValueWithState(r, v, &decodeState{opts: DefaultOptions()})
 }
 
 func unmarshalValueWithState(r io.Reader, v reflect.Value, state *decodeState) (err error) {
@@ -451,6 +603,8 @@ func unmarshalValueWithState(r io.Reader, v reflect.Value, state *decodeState) (
 	return
 }
 
+// MarshalError is returned by Marshal when attempting to encode a Go value
+// whose type has no bencode representation.
 type MarshalError struct {
 	T reflect.Type
 }
@@ -493,9 +647,7 @@ func (a stringValueArray) Less(i, j int) bool { return a[i].key < a[j].key }
 
 func (a stringValueArray) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
 
-func writeSVList(w io.Writer, svList stringValueArray) (err error) {
-	sort.Sort(svList)
-
+func writeSortedSVList(w io.Writer, svList stringValueArray) (err error) {
 	for _, sv := range svList {
 		if sv.isValueNil() {
 			continue // Skip null values
@@ -511,6 +663,11 @@ func writeSVList(w io.Writer, svList stringValueArray) (err error) {
 		}
 	}
 	return
+}
+
+func writeSVList(w io.Writer, svList stringValueArray) (err error) {
+	sort.Sort(svList)
+	return writeSortedSVList(w, svList)
 }
 
 func writeMap(w io.Writer, val reflect.Value) (err error) {
@@ -545,17 +702,20 @@ func writeMap(w io.Writer, val reflect.Value) (err error) {
 	return
 }
 
-func bencodeKey(field reflect.StructField, sv *stringValue) (key string) {
+func bencodeKey(field reflect.StructField, sv *stringValue) (key string, skip bool) {
 	key = field.Name
 	tag := field.Tag
 	if len(tag) > 0 {
-		// Backwards compatability
+		// Backwards compatibility:
 		// If there's a bencode key/value entry in the tag, use it.
+		bencodeTag := tag.Get("bencode")
+		if bencodeTag == "-" {
+			return "", true
+		}
 		var tagOpt tagOptions
-		key, tagOpt = parseTag(tag.Get("bencode"))
+		key, tagOpt = parseTag(bencodeTag)
 		if len(key) == 0 {
-			key = tag.Get("bencode")
-			if len(key) == 0 && !strings.Contains(string(tag), ":") {
+			if len(bencodeTag) == 0 && !strings.Contains(string(tag), ":") {
 				// If there is no ":" in the tag, assume it is an old-style tag.
 				key = string(tag)
 			} else {
@@ -569,7 +729,7 @@ func bencodeKey(field reflect.StructField, sv *stringValue) (key string) {
 	if sv != nil {
 		sv.key = key
 	}
-	return
+	return key, false
 }
 
 // tagOptions is the string following a comma in a struct field's "bencode"
@@ -608,11 +768,6 @@ func (o tagOptions) Contains(optionName string) bool {
 }
 
 func writeStruct(w io.Writer, val reflect.Value) (err error) {
-	_, err = fmt.Fprint(w, "d")
-	if err != nil {
-		return
-	}
-
 	typ := val.Type()
 
 	numFields := val.NumField()
@@ -624,17 +779,31 @@ func writeStruct(w io.Writer, val reflect.Value) (err error) {
 			continue // ignore unexported fields
 		}
 		var sv stringValue
-		bencodeKey(field, &sv)
-		// The tag `bencode:"-"` should mean that this field must be ignored
-		// See https://golang.org/pkg/encoding/json/#Marshal or https://golang.org/pkg/encoding/xml/#Marshal
-		if sv.key == "-" {
+		// The tag `bencode:"-"` ignores this field (`bencode:"-,"` names key "-").
+		// See https://pkg.go.dev/encoding/json#Marshal
+		if _, skip := bencodeKey(field, &sv); skip {
 			continue
 		}
 		sv.value = val.Field(i)
+		if sv.isValueNil() {
+			continue
+		}
 		svList = append(svList, sv)
 	}
 
-	err = writeSVList(w, svList)
+	sort.Sort(svList)
+	for i := 1; i < len(svList); i++ {
+		if svList[i].key == svList[i-1].key {
+			return fmt.Errorf("bencode: duplicate struct dictionary key %q", svList[i].key)
+		}
+	}
+
+	_, err = fmt.Fprint(w, "d")
+	if err != nil {
+		return
+	}
+
+	err = writeSortedSVList(w, svList)
 	if err != nil {
 		return
 	}
@@ -647,19 +816,8 @@ func writeStruct(w io.Writer, val reflect.Value) (err error) {
 }
 
 func writeRawMessage(w io.Writer, raw []byte) error {
-	if len(raw) == 0 {
-		return errors.New("bencode: cannot marshal empty RawMessage")
-	}
-	var sink RawMessage
-	dec := NewDecoder(bytes.NewReader(raw)).
-		SetMaxStringLength(-1).
-		SetMaxDepth(-1).
-		SetMaxElements(-1)
-	if err := dec.Unmarshal(&sink); err != nil {
-		return fmt.Errorf("bencode: invalid RawMessage: %w", err)
-	}
-	if len(sink) != len(raw) {
-		return errors.New("bencode: trailing data in RawMessage")
+	if err := validateRawMessage(raw); err != nil {
+		return err
 	}
 	_, err := w.Write(raw)
 	return err
@@ -747,9 +905,9 @@ func (sv stringValue) isValueNil() bool {
 //
 // Integer values encode as bencode integers.
 //
-// String values encode as bencode strings.
+// String and []byte (and slices of uint8-kind types) values encode as bencode strings.
 //
-// Array and slice values encode as bencode arrays.
+// Arrays (including [N]byte) and other slices encode as bencode lists.
 //
 // Struct values encode as bencode maps. Each exported struct field
 // becomes a member of the object.
@@ -761,24 +919,34 @@ func (sv stringValue) isValueNil() bool {
 //	Field int
 //
 //	// Field appears in bencode as key "myName".
-//	Field int "myName"
+//	Field int `bencode:"myName"`
+//
+//	// Field is ignored by Marshal and Unmarshal.
+//	Field int `bencode:"-"`
+//
+//	// Field appears in bencode as key "-".
+//	Field int `bencode:"-,"`
 //
 // Anonymous (embedded) struct fields are encoded as nested dictionaries under
 // their type name (unless overridden by a struct tag).
 //
 // Map values encode as bencode objects.
-// The map's key type must be string; the object keys are used directly
+// The map's key type must have string kind; the object keys are used directly
 // as map keys.
 //
 // Interface values encode as the value contained inside the interface.
+// Nil interface values are omitted from structs and maps, and return an error
+// inside slices/arrays or at the top level (typed nil pointers inside an
+// interface are not omitted and return a MarshalError).
 // RawMessage values are written verbatim after verifying they contain a single
-// valid, non-empty bencode value (use `omitempty` on struct fields to skip an
-// empty RawMessage).
+// valid, non-empty bencode value (non-strict, to preserve legacy payloads such
+// as BitTorrent info dictionaries; use `omitempty` on struct fields to skip an
+// empty RawMessage). Duplicate emitted struct dictionary keys return an error.
 //
-// Boolean, Pointer (except non-nil *RawMessage), Channel, complex, and function
-// values cannot be encoded in bencode. Attempting to encode such a value causes
-// Marshal to return a MarshalError (note that Marshal writes directly to w and
-// may emit partial output before failing).
+// Boolean, Float, Pointer (except non-nil *RawMessage), Channel, complex, and
+// function values cannot be encoded in bencode. Attempting to encode such a
+// value causes Marshal to return a MarshalError (note that Marshal writes
+// directly to w and may emit partial output before failing).
 //
 // Bencode cannot represent cyclic data structures and Marshal does not
 // handle them.  Passing cyclic structures to Marshal will result in
