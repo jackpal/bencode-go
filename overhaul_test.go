@@ -252,3 +252,45 @@ func TestDecodeConsistency(t *testing.T) {
 		t.Fatal("expected error for +3:abc in non-strict Decode")
 	}
 }
+
+func TestMarshalRawMessageValidation(t *testing.T) {
+	type withRaw struct {
+		Info RawMessage `bencode:"info"`
+		Z    int        `bencode:"z"`
+	}
+	type withOmit struct {
+		Info RawMessage `bencode:"info,omitempty"`
+		Z    int        `bencode:"z"`
+	}
+
+	var buf bytes.Buffer
+	if err := Marshal(&buf, withRaw{Z: 3}); err == nil {
+		t.Fatalf("expected error marshaling nil RawMessage, got %q", buf.String())
+	}
+	buf.Reset()
+	if err := Marshal(&buf, withRaw{Info: RawMessage{}, Z: 3}); err == nil {
+		t.Fatalf("expected error marshaling empty RawMessage, got %q", buf.String())
+	}
+	buf.Reset()
+	if err := Marshal(&buf, withRaw{Info: RawMessage("garbage"), Z: 3}); err == nil {
+		t.Fatalf("expected error marshaling invalid RawMessage, got %q", buf.String())
+	}
+	buf.Reset()
+	if err := Marshal(&buf, withRaw{Info: RawMessage("i1eextra"), Z: 3}); err == nil {
+		t.Fatalf("expected error marshaling RawMessage with trailing data, got %q", buf.String())
+	}
+	buf.Reset()
+	if err := Marshal(&buf, withRaw{Info: RawMessage("4:spam"), Z: 3}); err != nil {
+		t.Fatalf("unexpected error marshaling valid RawMessage: %v", err)
+	}
+	if got := buf.String(); got != "d4:info4:spam1:zi3ee" {
+		t.Fatalf("got %q, want %q", got, "d4:info4:spam1:zi3ee")
+	}
+	buf.Reset()
+	if err := Marshal(&buf, withOmit{Z: 3}); err != nil {
+		t.Fatalf("unexpected error marshaling omitempty RawMessage: %v", err)
+	}
+	if got := buf.String(); got != "d1:zi3ee" {
+		t.Fatalf("got %q, want %q", got, "d1:zi3ee")
+	}
+}

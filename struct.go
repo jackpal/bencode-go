@@ -10,6 +10,7 @@
 package bencode
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -699,6 +700,25 @@ func writeStruct(w io.Writer, val reflect.Value) (err error) {
 	return
 }
 
+func writeRawMessage(w io.Writer, raw []byte) error {
+	if len(raw) == 0 {
+		return errors.New("bencode: cannot marshal empty RawMessage")
+	}
+	var sink RawMessage
+	dec := NewDecoder(bytes.NewReader(raw)).
+		SetMaxStringLength(-1).
+		SetMaxDepth(-1).
+		SetMaxElements(-1)
+	if err := dec.Unmarshal(&sink); err != nil {
+		return fmt.Errorf("bencode: invalid RawMessage: %w", err)
+	}
+	if len(sink) != len(raw) {
+		return errors.New("bencode: trailing data in RawMessage")
+	}
+	_, err := w.Write(raw)
+	return err
+}
+
 func writeValue(w io.Writer, val reflect.Value) (err error) {
 	if !val.IsValid() {
 		err = errors.New("Can't write null value")
@@ -706,12 +726,10 @@ func writeValue(w io.Writer, val reflect.Value) (err error) {
 	}
 
 	if val.Type() == rawMessageType {
-		_, err = w.Write(val.Bytes())
-		return err
+		return writeRawMessage(w, val.Bytes())
 	}
 	if val.Kind() == reflect.Ptr && !val.IsNil() && val.Type().Elem() == rawMessageType {
-		_, err = w.Write(val.Elem().Bytes())
-		return err
+		return writeRawMessage(w, val.Elem().Bytes())
 	}
 
 	switch v := val; v.Kind() {
@@ -799,16 +817,22 @@ func (sv stringValue) isValueNil() bool {
 //	// Field appears in bencode as key "myName".
 //	Field int "myName"
 //
-// Anonymous struct fields are ignored.
+// Anonymous (embedded) struct fields are encoded as nested dictionaries under
+// their type name (unless overridden by a struct tag).
 //
 // Map values encode as bencode objects.
 // The map's key type must be string; the object keys are used directly
 // as map keys.
 //
-// Boolean, Pointer, Interface, Channel, complex, and function values cannot
-// be encoded in bencode.
-// Attempting to encode such a value causes Marshal to return
-// a MarshalError.
+// Interface values encode as the value contained inside the interface.
+// RawMessage values are written verbatim after verifying they contain a single
+// valid, non-empty bencode value (use `omitempty` on struct fields to skip an
+// empty RawMessage).
+//
+// Boolean, Pointer (except non-nil *RawMessage), Channel, complex, and function
+// values cannot be encoded in bencode. Attempting to encode such a value causes
+// Marshal to return a MarshalError (note that Marshal writes directly to w and
+// may emit partial output before failing).
 //
 // Bencode cannot represent cyclic data structures and Marshal does not
 // handle them.  Passing cyclic structures to Marshal will result in

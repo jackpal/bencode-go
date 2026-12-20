@@ -73,6 +73,7 @@ file for details.)
 
 | tag    | Notes                                                                           |
 | ------ | ------------------------------------------------------------------------------- |
+| v1.2.3 | Reject empty, invalid, or trailing-data `RawMessage` values in `Marshal` instead of emitting corrupt bencode, and fix the `Marshal` doc comment. |
 | v1.2.2 | Reject integer/float overflows in `Unmarshal` (thanks #26), fix nil/pointer/`[]byte`/`bencode:"-"` handling, tighten `RawMessage` validation, and align `Decode` with `Unmarshal`. |
 | v1.2.1 | Fix reflection panics when unmarshaling into maps with concrete element types.  |
 | v1.2.0 | Added `RawMessage` support, `Decoder.Buffered()`, and skip unexported fields.   |
